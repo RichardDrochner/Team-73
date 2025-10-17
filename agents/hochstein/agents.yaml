@@ -1,0 +1,6 @@
+%YAML 1.2
+---
+
+AGENT_1:
+  IMPORT_PATH: 'hochstein.agent_1.DQN.DQNAgent()'
+  LOAD_PATH: 'hochstein/agent_1/dqn_v1.pth'

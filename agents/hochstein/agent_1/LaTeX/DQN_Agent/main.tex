@@ -1,0 +1,158 @@
+\documentclass[9pt]{extarticle} % use 8pt or 9pt; extarticle supports smaller sizes
+\usepackage[margin=12mm]{geometry}
+
+\usepackage{graphicx}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{amsmath,amssymb}
+\usepackage{etoolbox}   % for AtBeginEnvironment
+\usepackage{booktabs}   % nicer tables (optional)
+\usepackage{float}      % for [H] float specifier
+\usepackage{natbib}            % author-year citations
+
+% --- optionally bump all text size up/down one step ---
+% \renewcommand\normalsize{\large}
+
+% make just the algorithm smaller (or larger)
+\AtBeginEnvironment{algorithmic}{\small} % try \footnotesize or \scriptsize if needed
+
+\title{DQN Agent: Network, Acting, and Online TD(0) Learning}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+
+\section{Agent Algorithm}
+\subsection{QNet}
+\begin{algorithm}[H]
+\caption{QNet}
+\begin{algorithmic}[1]
+\State \textbf{Inputs:} observation dim $S$ (here $S{=}17$), number of actions $A{=}5$
+\State \textbf{Params:} two hidden layers (128 units, ReLU)
+\Function{Forward}{$x \in \mathbb{R}^{S}$}
+  \State \Return $Q(x;\theta) \in \mathbb{R}^{A}$ \Comment{linear $\to$ ReLU $\to$ linear $\to$ ReLU $\to$ linear}
+\EndFunction
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{DQNAgent (Init \& Environment Config)}
+\begin{algorithm}[H]
+\caption{DQNAgent.Initialize}
+\begin{algorithmic}[1]
+\State \textbf{Inputs:} player id, lr $\alpha{=}10^{-3}$, discount $\gamma{=}0.99$, $\varepsilon{=}0.1$,
+      optional \texttt{load\_path}, \texttt{save\_path}
+\State set device (\texttt{cuda} if available else \texttt{cpu})
+\State set team identities (self vs.\ opponent)
+\State $S \gets 17$, $A \gets 5$
+\State build online network $Q(\cdot;\theta)$ as \textsc{QNet}$(S,A)$; if \texttt{load\_path} provided, load weights
+\State optimizer $\gets \text{Adam}(\theta,\text{lr}=\alpha)$
+\State set $\gamma,\varepsilon$
+\Function{SetEnvCfg}{$\text{env\_cfg}$}
+  \State read $\text{max\_units}\to M$, map size $(W,H)$, $E_{\max}$ (default $100$)
+\EndFunction
+\Function{SaveAgent}{}
+  \State save $\theta$ to \texttt{save\_path}
+\EndFunction
+\Function{SetToEvalMode}{}
+  \State $\varepsilon\gets 0$; disable exploration; set network to eval mode
+\EndFunction
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Action Selection (Per Step, All Units)}
+\begin{algorithm}[H]
+\caption{DQNAgent.Act}
+\begin{algorithmic}[1]
+\State \textbf{Inputs:} step $t$, observation $o_t$
+\State query ally availability: $(\text{ally\_mask},\_,\_)\gets \texttt{fg.get\_ally\_arrays}(\text{team\_id}, o_t)$
+\State $A_t \gets \mathbf{0}_{M\times 3}$ \Comment{per-unit action slots: [dir, 0, 0]}
+\For{\textbf{each} unit id $u$ where \texttt{ally\_mask[$u$]} is True}
+  \State $s^u_t \gets \texttt{fg.state\_for\_unit}(\text{self}, u, t, o_t)$ \Comment{length 17 feature vector}
+  \State \textbf{Epsilon-greedy:}
+  \State \quad with prob.\ $\varepsilon$: $a^u_t \sim \text{Uniform}\{0,\dots,4\}$
+  \State \quad else: $a^u_t \gets \arg\max_{a\in\{0..4\}} Q(s^u_t;\theta)_a$
+  \State set $A_t[u,0]\gets a^u_t$; $A_t[u,1]\gets 0$; $A_t[u,2]\gets 0$ \Comment{movement only}
+\EndFor
+\State \Return $A_t$ \Comment{shape $(M,3)$}
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Learning (Online TD(0) Each Step)}
+\begin{algorithm}[H]
+\caption{DQNAgent.Update}
+\begin{algorithmic}[1]
+\State \textbf{Inputs:} step $t$, $o_t$, reward $r_{t+1}$, actions $A_t$, terminated flag,
+       next observation $o_{t+1}$
+\State get ally masks at $t$ and $t{+}1$: $\text{mask}_t,\text{mask}_{t+1} \gets \texttt{fg.get\_ally\_arrays}(\cdot)$
+\State initialize empty minibatch lists $\mathcal{B} = \{S, A, R, S', D\}$
+\For{\textbf{each} unit $u$ where $\text{mask}_t[u]$ is True}
+  \State $s \gets \texttt{fg.state\_for\_unit}(\text{self}, u, t, o_t)$
+  \State $a \gets A_t[u,0]$ \textbf{if} $a\in\{0..4\}$ \textbf{else continue}
+  \State $s' \gets \texttt{fg.state\_for\_unit}(\text{self}, u, t{+}1, o_{t+1})$
+  \State $d \gets \mathbf{1}\{\text{terminated} \lor \neg \text{mask}_{t+1}[u]\}$
+  \State append $(s,a,r_{t+1},s',d)$ to $\mathcal{B}$
+\EndFor
+\If{$|\mathcal{B}| = 0$} \State \Return \EndIf
+\State \textbf{Compute targets (vectorized over batch):}
+\State $Q_{\text{pred}} \gets Q(S;\theta)$ \Comment{$(B,A)$}
+\State $V'(S') \gets \max_{a'} Q(S';\theta)_{a'}$ \Comment{$(B,1)$}
+\State $y \gets R + (1{-}D)\,\gamma\, V'(S')$ \Comment{$(B,1)$}
+\State build $Q_{\text{tgt}} \gets Q_{\text{pred}}$; replace taken-action column with $y$
+\State \textbf{Loss:} $L(\theta) \gets \text{MSE}\big(Q_{\text{pred}}, Q_{\text{tgt}}\big)$
+\State \textbf{Update:} zero grads; backprop $\nabla_\theta L$; clip gradients to $5.0$; optimizer step
+\end{algorithmic}
+\end{algorithm}
+\noindent\textit{Note.} The one-step TD(0) target
+$y = R + (1{-}D)\,\gamma \max_{a'} Q(S';\theta)_{a'}$
+follows the standard TD(0) update \citep{Sutton1988,SuttonBarto2018}.
+Using the max over next-state actions corresponds to Q-learning’s off-policy target \citep{WatkinsDayan1992},
+and the neural approximation with replay/SGD popularized DQN \citep{Mnih2015}.
+
+\clearpage
+\section{Per-unit State Vector (length 17)}
+Let map width/height be $W,H$ and maximum unit energy be $E_{\max}$. Unless noted, values are normalized to $[0,1]$.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{r l p{0.62\textwidth}}
+\toprule
+\# & \textbf{Feature} & \textbf{Definition / Notes} \\
+\midrule
+\multicolumn{3}{l}{\textbf{Unit}}\\
+1 & $x/W$ & Unit $x$-position, normalized. \\
+2 & $y/H$ & Unit $y$-position, normalized. \\
+3 & $\text{energy}/E_{\max}$ & Unit energy, normalized. \\
+4 & \texttt{step\_frac} & Episode progress: $\text{step}/\text{episode\_length}\in[0,1)$. \\
+\addlinespace
+\multicolumn{3}{l}{\textbf{Relics (visible this step)}}\\
+5 & \texttt{has\_visible\_relic} & $1$ if any \texttt{relic\_nodes\_mask} is \texttt{True}, else $0$. \\
+6 & $\Delta x_{\text{relic}}/W$ & $\Delta x$ to nearest visible relic (0 if none). \\
+7 & $\Delta y_{\text{relic}}/H$ & $\Delta y$ to nearest visible relic (0 if none). \\
+8 & $d_{\text{relic}}/(W+H)$ & Distance to nearest visible relic (1 if none). \\
+9 & \texttt{visible\_relic\_frac} & Fraction of relic slots currently visible $\in[0,1]$. \\
+\addlinespace
+\multicolumn{3}{l}{\textbf{Map geometry (edges)}}\\
+10 & $\text{dist}_{\text{left}}/W$ & Distance to left edge, normalized. \\
+11 & $\text{dist}_{\text{right}}/W$ & Distance to right edge, normalized. \\
+12 & $\text{dist}_{\text{top}}/H$ & Distance to top edge, normalized. \\
+13 & $\text{dist}_{\text{bottom}}/H$ & Distance to bottom edge, normalized. \\
+\addlinespace
+\multicolumn{3}{l}{\textbf{Nearby units}}\\
+14 & $d_{\text{ally}}/(W+H)$ & Distance to nearest ally (excluding self) (1 if none). \\
+15 & $d_{\text{enemy}}/(W+H)$ & Distance to nearest visible enemy (1 if none). \\
+16 & $\Delta x_{\text{enemy}}/W$ & $\Delta x$ to nearest visible enemy (0 if none). \\
+17 & $\Delta y_{\text{enemy}}/H$ & $\Delta y$ to nearest visible enemy (0 if none). \\
+\bottomrule
+\end{tabular}
+\caption{Per-unit feature vector (length 17).}
+\end{table}
+
+\clearpage
+\bibliographystyle{plainnat}
+\bibliography{refs}
+
+
+\end{document}
+
